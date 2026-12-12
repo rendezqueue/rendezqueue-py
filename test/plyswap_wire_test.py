@@ -119,6 +119,8 @@ def test_omitted_empty_values_and_serialization():
         b'{"self":"YQ","peer":null}',
         b'{"self":"YQ","next":false}',
         b'{"self":"YQ","ttl":20}',
+        b'{"self":"a","b64":-0}',
+        b'{"self":"a","b64":1e0}',
         b'{"self":"YQ","room":""}',
         b'{"self":"YQ","offset":0}',
         b'{"self":"\xff"}',

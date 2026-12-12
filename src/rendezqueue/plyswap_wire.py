@@ -68,6 +68,8 @@ def _object(body: bytes, allow_room: bool) -> Dict[str, Any]:
     obj = json.loads(
         body.decode("utf-8"),
         object_pairs_hook=_unique_object,
+        # The only numeric field is the unsigned bitmap. int("-0") loses the sign.
+        parse_int=lambda s: int(s) if len(s) == 1 else _invalid_constant(s),
         parse_constant=_invalid_constant,
     )
     allowed = {"self", "peer", "values", "next", "b64"}
