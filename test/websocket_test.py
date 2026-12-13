@@ -3,13 +3,18 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 import json
+import socket
 from pathlib import Path
 from queue import Queue
 import threading
 
 import pytest
 import sxpb
-from websockets.exceptions import ConnectionClosedError, InvalidStatus
+from websockets.exceptions import (
+    ConnectionClosedError,
+    ConnectionClosedOK,
+    InvalidStatus,
+)
 from websockets.sync.client import connect
 from websockets.sync.server import serve
 
@@ -21,13 +26,11 @@ from rendezqueue.plyswap_cache import PlySwapCache
 from rendezqueue.plyswap_client import ClientState
 from rendezqueue.plyswap_wire import decode_request, encode_request
 from rendezqueue.ws_client import Channel
-from rendezqueue.ws_server import listen
 
 
 @pytest.fixture
 def endpoint(server):
-    with listen(server.plyswap, "127.0.0.1", 0, PATH) as port:
-        yield f"ws://127.0.0.1:{port}{PATH}"
+    return f"ws://127.0.0.1:{server.server_port}{PATH}"
 
 
 SCENARIOS = Path(__file__).parent / "plyswap" / "websocket"
@@ -64,10 +67,12 @@ def test_wire_scenario(server, endpoint, path):
                 assert json.loads(frame) == step["res"], index
 
 
-def test_socket_is_pinned_to_the_exact_path_and_first_room(endpoint):
-    with pytest.raises(InvalidStatus) as invalid:
-        connect(endpoint + "?room=a", proxy=None)
-    assert invalid.value.response.status_code == 404
+@pytest.mark.parametrize("server", ["/tryswap"], indirect=True)
+def test_socket_is_pinned_to_the_exact_path_and_first_room(server, endpoint):
+    for path in [PATH + "?room=a", "/" + PATH, "/tryswap"]:
+        with pytest.raises(InvalidStatus) as invalid:
+            connect(f"ws://127.0.0.1:{server.server_port}{path}", proxy=None)
+        assert invalid.value.response.status_code == 404
     with connect(endpoint, proxy=None) as ws:
         ws.send('{"room":"a","self":"x"}')
         assert json.loads(ws.recv(timeout=3)) == {"room": "a", "self": "x"}
@@ -75,6 +80,25 @@ def test_socket_is_pinned_to_the_exact_path_and_first_room(endpoint):
         with pytest.raises(ConnectionClosedError) as closed:
             ws.recv(timeout=3)
         assert closed.value.rcvd and closed.value.rcvd.code == 1008
+
+
+def test_shutdown_closes_sessions_even_with_an_incomplete_post(server, endpoint):
+    with (
+        socket.create_connection(server.server_address, timeout=3) as slow,
+        connect(endpoint, proxy=None) as ws,
+    ):
+        slow.sendall(
+            f"POST {PATH} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 32\r\n\r\n{{".encode()
+        )
+        ws.send('{"room":"a","self":"x"}')
+        assert json.loads(ws.recv(timeout=3)) == {"room": "a", "self": "x"}
+        stopped = threading.Thread(target=server.shutdown)
+        stopped.start()
+        stopped.join(3)
+        assert not stopped.is_alive()
+        with pytest.raises(ConnectionClosedOK):
+            ws.recv(timeout=3)
+        assert ws.close_code == 1001
 
 
 def test_redirect_cannot_move_the_channel(endpoint, server):
@@ -98,7 +122,7 @@ def test_redirect_cannot_move_the_channel(endpoint, server):
             client.stop()
 
 
-def test_native_pong_renews_only_the_last_two_distinct_publications():
+def test_native_pong_renews_only_the_last_two_distinct_publications(server, endpoint):
     renewed = threading.Event()
     now = 0
 
@@ -109,11 +133,8 @@ def test_native_pong_renews_only_the_last_two_distinct_publications():
                 renewed.set()
             return ok
 
-    cache = Cache(ttl=1, clock=lambda: now)
-    with (
-        listen(cache, "127.0.0.1", 0) as port,
-        connect(f"ws://127.0.0.1:{port}/", proxy=None) as ws,
-    ):
+    server.plyswap = cache = Cache(ttl=1, clock=lambda: now)
+    with connect(endpoint, proxy=None) as ws:
         for xid in (b"a", b"b", b"c", b"c"):
             message = Message(xid, b"p", xid + b"1", (xid,))
             ws.send(encode_request(message, b"r").decode())

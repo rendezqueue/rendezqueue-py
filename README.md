@@ -21,12 +21,13 @@ Then you can run `pdm` naturally if `~/.local/bin/` is in your `$PATH`, or you c
 
 ```shell
 pdm run rendezqueue-server --http_port 15050
-# Alternativly specify a WebSocket port alongside or instead of HTTP
-# using the flag: --ws_port 15051
 ```
 
-This serves PlySwap at `/`; `--http_path` selects a different full path.
-To also serve TrySwap, pass `--tryswap_http_path /tryswap`.
+This serves PlySwap at both `http://127.0.0.1:15050/` and `ws://127.0.0.1:15050/`.
+The two transports share one listener and room cache.
+Supply `--ssl_cert` and `--ssl_key` for HTTPS and WSS.
+
+To also serve TrySwap over HTTP/HTTPS only, pass `--tryswap_http_path /tryswap`.
 
 ```shell
 pdm run rendezqueue-swap --url http://127.0.0.1:15050/ --room example --value hello

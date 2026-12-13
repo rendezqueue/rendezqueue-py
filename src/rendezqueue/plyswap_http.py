@@ -1,5 +1,6 @@
 """HTTP admission for PlySwap. No socket work takes a cache lock."""
 
+import asyncio
 import json
 import re
 from http.server import BaseHTTPRequestHandler
@@ -19,8 +20,11 @@ def _error(status: int, message: str) -> Tuple[int, bytes]:
     return status, json.dumps({"error": message}, separators=(",", ":")).encode("ascii")
 
 
-def _dispatch(
-    handler: BaseHTTPRequestHandler, cache: PlySwapCache, endpoint: str
+async def _dispatch(
+    handler: BaseHTTPRequestHandler,
+    reader: asyncio.StreamReader,
+    cache: PlySwapCache,
+    endpoint: str,
 ) -> Tuple[int, bytes]:
     # self.path loses leading-double-slash aliases in BaseHTTPRequestHandler.
     target = handler.requestline.split()[1]
@@ -57,11 +61,11 @@ def _dispatch(
     if length + len(target.partition("?")[2]) > REQUEST_LIMIT:
         return _error(413, "request too large")
     try:
-        body = handler.rfile.read(length)
+        body = await reader.readexactly(length)
+    except asyncio.IncompleteReadError:
+        return _error(400, "incomplete request body")
     except OSError:
         return _error(400, "body read failed")
-    if len(body) != length:
-        return _error(400, "incomplete request body")
     try:
         envelope = decode_request(body, query_room)
     except (ValueError, RecursionError):
@@ -72,8 +76,13 @@ def _dispatch(
     return 200, encode_response(reply, envelope.b64)
 
 
-def handle(handler: BaseHTTPRequestHandler, cache: PlySwapCache, endpoint: str) -> None:
-    status, body = _dispatch(handler, cache, endpoint)
+async def handle(
+    handler: BaseHTTPRequestHandler,
+    reader: asyncio.StreamReader,
+    cache: PlySwapCache,
+    endpoint: str,
+) -> None:
+    status, body = await _dispatch(handler, reader, cache, endpoint)
     # Close even on early admission errors: unread bytes cannot become another
     # request. A failed response write never rolls back an admitted transition.
     handler.close_connection = True

@@ -1,15 +1,13 @@
-"""Optional WebSocket listener over the same cache as the threaded HTTP server."""
+"""WebSocket upgrades and subscriptions on the PlySwap HTTP listener."""
 
 import asyncio
-import ssl
-from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import contextmanager
 from http import HTTPStatus
-from typing import Callable, Iterator, Optional
+from typing import Callable, Optional
 
-from websockets.asyncio.server import ServerConnection, serve
+from websockets.asyncio.server import Server, ServerConnection
 from websockets.exceptions import ConnectionClosed
 from websockets.http11 import Request
+from websockets.server import ServerProtocol
 
 from .plyswap import Message
 from .plyswap_cache import PlySwapCache, Watch
@@ -109,67 +107,28 @@ class _Connection:
             await asyncio.gather(heartbeat, incoming, return_exceptions=True)
 
 
-@contextmanager
-def listen(
-    cache: PlySwapCache,
-    host: str,
-    port: int,
-    path: str = "/",
-    *,
-    tls: Optional[ssl.SSLContext] = None,
-) -> Iterator[int]:
-    """Run a listener on a dedicated loop until context exit; yield its bound port."""
-    started: Future[tuple[int, Callable[[], None]]] = Future()
+def upgrades(path: str, cache: Callable[[], PlySwapCache]) -> Server:
+    slots = asyncio.Semaphore(256)
 
-    async def run() -> None:
-        loop = asyncio.get_running_loop()
-        stop = asyncio.Event()
-        slots = asyncio.Semaphore(256)
+    def check_path(socket: ServerConnection, request: Request):
+        if request.path != path:
+            return socket.respond(HTTPStatus.NOT_FOUND, "unknown endpoint\n")
+        return None
 
-        def shutdown() -> None:
-            loop.call_soon_threadsafe(stop.set)
+    async def handle(socket: ServerConnection) -> None:
+        if slots.locked():
+            await socket.close(1013, "too many connections")
+            return
+        async with slots:
+            await _Connection(socket, cache()).run()
 
-        def check_path(socket: ServerConnection, request: Request):
-            if request.path != path:
-                return socket.respond(HTTPStatus.NOT_FOUND, "unknown endpoint\n")
-            return None
+    return Server(handle, process_request=check_path, open_timeout=IO_TIMEOUT)
 
-        async def handle(socket: ServerConnection) -> None:
-            if slots.locked():
-                await socket.close(1013, "too many connections")
-                return
-            async with slots:
-                await _Connection(socket, cache).run()
 
-        async with serve(
-            handle,
-            host,
-            port,
-            ssl=tls,
-            process_request=check_path,
-            compression=None,
-            ping_interval=None,
-            max_size=REQUEST_LIMIT,
-            open_timeout=IO_TIMEOUT,
-            close_timeout=1,
-        ) as server:
-            bound = next(iter(server.sockets)).getsockname()[1]
-            started.set_result((bound, shutdown))
-            await stop.wait()
-
-    def worker() -> None:
-        try:
-            asyncio.run(run())
-        except Exception as error:
-            if started.done():
-                raise
-            started.set_exception(error)
-
-    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="plyswap-ws") as pool:
-        task = pool.submit(worker)
-        bound, stop = started.result()
-        try:
-            yield bound
-        finally:
-            stop()
-            task.result()
+def connection(server: Server) -> ServerConnection:
+    return ServerConnection(
+        ServerProtocol(max_size=REQUEST_LIMIT),
+        server,
+        ping_interval=None,
+        close_timeout=1,
+    )

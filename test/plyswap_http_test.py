@@ -1,3 +1,4 @@
+import asyncio
 import http.client
 import json
 import socket
@@ -337,20 +338,14 @@ def test_idle_cleanup_without_requests_even_while_body_is_blocked(server):
     body_started = threading.Event()
     body_finished = threading.Event()
     cleaned = threading.Event()
-    original_post = QuietHandler.do_POST
+    original_read = asyncio.StreamReader.readexactly
     original_sweep = server.plyswap.sweep
 
-    def observed_post(handler):
-        original_read = handler.rfile.read
-
-        def observed_read(length):
-            body_started.set()
-            result = original_read(length)
-            body_finished.set()
-            return result
-
-        with patch.object(handler.rfile, "read", observed_read):
-            original_post(handler)
+    async def observed_read(reader, length):
+        body_started.set()
+        result = await original_read(reader, length)
+        body_finished.set()
+        return result
 
     def observed_sweep():
         original_sweep()
@@ -358,7 +353,7 @@ def test_idle_cleanup_without_requests_even_while_body_is_blocked(server):
             cleaned.set()
 
     with (
-        patch.object(QuietHandler, "do_POST", observed_post),
+        patch.object(asyncio.StreamReader, "readexactly", observed_read),
         patch.object(server.plyswap, "sweep", observed_sweep),
     ):
         with socket.create_connection(server.server_address[:2], timeout=5) as conn:
