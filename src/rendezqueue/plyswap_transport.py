@@ -1,4 +1,4 @@
-"""Fixed-channel synchronous HTTP transport."""
+"""Shared endpoint and publication limits, plus synchronous HTTP transport."""
 
 import ssl
 import urllib.error
@@ -21,26 +21,37 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def validate_endpoint(endpoint: str, room: bytes, schemes: tuple[str, ...]) -> None:
+    parsed = urlsplit(endpoint)
+    if (
+        parsed.scheme not in schemes
+        or not parsed.hostname
+        or "?" in endpoint
+        or "#" in endpoint
+        or parsed.username is not None
+        or parsed.password is not None
+    ):
+        raise ValueError(
+            f"absolute {schemes[0].upper()}(S) endpoint without query/fragment required"
+        )
+    if not room:
+        raise ValueError("room must not be empty")
+    if len(encode_request(Message(b"\x00"), room, 7)) > REQUEST_LIMIT:
+        raise ValueError("room exceeds request envelope limit")
+
+
+def publication(message: Message, room: bytes) -> bytes:
+    body = encode_request(message, room, 7)
+    if len(body) > REQUEST_LIMIT:
+        raise ValueError(
+            "not sent: request exceeds 1 MiB; frozen batch remains retained"
+        )
+    return body
+
+
 class HttpTransport:
     def __init__(self, endpoint: str, room: bytes) -> None:
-        parsed = urlsplit(endpoint)
-        if (
-            parsed.scheme not in ("http", "https")
-            or not parsed.hostname
-            or parsed.query
-            or parsed.fragment
-            or "?" in endpoint
-            or "#" in endpoint
-            or parsed.username is not None
-            or parsed.password is not None
-        ):
-            raise ValueError(
-                "absolute HTTP(S) endpoint without query/fragment required"
-            )
-        if not room:
-            raise ValueError("room must not be empty")
-        if len(encode_request(Message(b"\x00"), room, 7)) > REQUEST_LIMIT:
-            raise ValueError("room exceeds request envelope limit")
+        validate_endpoint(endpoint, room, ("http", "https"))
         self._endpoint = endpoint
         self._room = bytes(room)
         self._opener = urllib.request.build_opener(
@@ -50,11 +61,7 @@ class HttpTransport:
         )
 
     def exchange(self, message: Message) -> Optional[Message]:
-        body = encode_request(message, self._room, 7)
-        if len(body) > REQUEST_LIMIT:
-            raise ValueError(
-                "not sent: request exceeds 1 MiB; frozen batch remains retained"
-            )
+        body = publication(message, self._room)
         request = urllib.request.Request(
             self._endpoint,
             data=body,

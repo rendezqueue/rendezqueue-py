@@ -1,0 +1,22 @@
+(())  ; Alice disconnects without reading the reply.
+(()
+ (chan Alice)
+ (req (room "cut") (self "Alice-0") (peer "Bob-0") (next "Alice-1") (values (()) "hello"))
+)
+(()
+ (chan Alice)
+ (close +true)
+)
+
+; Bob's HTTP response proves the first publication reached the cache.
+(()
+ (req (room "cut") (self "Bob-0") (peer "Alice-0") (next "Bob-1") (values (()) "world"))
+ (res (room "cut") (self "Bob-0") (next "Alice-1") (values (()) "hello"))
+)
+
+; A new channel replays the same FULL with the same IDs.
+(()
+ (chan AliceRetry)
+ (req (room "cut") (self "Alice-0") (peer "Bob-0") (next "Alice-1") (values (()) "hello"))
+ (res (room "cut") (self "Alice-0") (next "Bob-1") (values (()) "world"))
+)

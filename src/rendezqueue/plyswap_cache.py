@@ -1,5 +1,6 @@
-"""Volatile per-ID inactivity policy; not part of the clock-free protocol."""
+"""Volatile per-ID inactivity policy, shared by HTTP and WebSocket publishers."""
 
+import asyncio
 import math
 import threading
 import time
@@ -11,10 +12,21 @@ from rendezqueue.plyswap import Message, PlySwap, PlySwapResponse
 DEFAULT_TTL = 20.0
 
 
+@dataclass(eq=False)
+class Watch:
+    """One notification, captured at admission rather than at socket write time."""
+
+    self_xid: bytes
+    peer_xid: bytes
+    ready: asyncio.Future[None]
+    reply: Optional[Message] = None
+
+
 @dataclass
 class _Room:
     core: PlySwap = field(default_factory=PlySwap)
     refreshed: Dict[bytes, float] = field(default_factory=dict)
+    watches: set[Watch] = field(default_factory=set)
 
     def expire(self, now: float, ttl: float) -> None:
         for self_xid, refreshed in list(self.refreshed.items()):
@@ -22,14 +34,27 @@ class _Room:
                 del self.refreshed[self_xid]
                 del self.core.rows[self_xid]
 
+    def notify(self, publisher: bytes) -> None:
+        for watch in tuple(self.watches):
+            if watch.peer_xid and watch.peer_xid != publisher:
+                continue
+            if watch.self_xid not in self.core.rows:
+                self.watches.remove(watch)
+                continue
+            reply = self.core.reply(watch.self_xid, watch.peer_xid)
+            if reply.peer_xid or reply.next_xid:
+                self.watches.remove(watch)
+                watch.reply = reply
+                watch.ready.get_loop().call_soon_threadsafe(
+                    watch.ready.set_result, None
+                )
+
 
 class PlySwapCache:
-    """Room-scoped service returning PlySwapResponse, including its room.
+    """Linearize expiry, publication, watch replacement and renewal under one lock.
 
-    One mutex covers clock sampling, expiry, serve and own-ID refresh.
-
-    Admission, JSON work and socket I/O must happen outside this cache. Sweep is
-    a full scan; rooms do not execute concurrently or have bounded sweep budgets.
+    Socket reads, writes and serialization never hold this lock. Sweep and
+    discovery are full scans, not hard latency or memory bounds.
     """
 
     def __init__(
@@ -47,25 +72,65 @@ class PlySwapCache:
         with self._lock:
             return len(self._rooms)
 
+    def _publish(self, room: bytes, request: Message) -> Optional[Message]:
+        now = self._clock()
+        state = self._rooms.get(room) or _Room()
+        state.expire(now, self.ttl)
+        result = state.core.serve(request)
+        if result is not None:
+            state.refreshed[request.self_xid] = now
+            self._rooms[room] = state
+            state.notify(request.self_xid)
+        elif not state.core.rows:
+            self._rooms.pop(room, None)
+        return result
+
     def serve(self, room: bytes, request: Message) -> Optional[PlySwapResponse]:
+        with self._lock:
+            result = self._publish(room, request)
+        return (
+            PlySwapResponse.from_message(room, result) if result is not None else None
+        )
+
+    def subscribe(
+        self, room: bytes, request: Message, previous: Optional[Watch]
+    ) -> tuple[Optional[Message], Optional[Watch]]:
+        """Replace a watch. Any previous.reply is now final and must go first."""
+        with self._lock:
+            if previous is not None and room in self._rooms:
+                self._rooms[room].watches.discard(previous)
+            result = self._publish(room, request)
+            if result is None or result.next_xid or result.peer_xid:
+                return result, None
+            state = self._rooms[room]
+            peer = (
+                state.core.rows[request.self_xid].peer_xid
+                if request.is_reference()
+                else request.peer_xid
+            )
+            watch = Watch(
+                request.self_xid, peer, asyncio.get_running_loop().create_future()
+            )
+            state.watches.add(watch)
+            return result, watch
+
+    def unsubscribe(self, room: bytes, watch: Watch) -> None:
+        with self._lock:
+            if room in self._rooms:
+                self._rooms[room].watches.discard(watch)
+
+    def refresh(self, room: bytes, ids: tuple[bytes, ...]) -> bool:
+        """A processed Pong renews the whole pair or neither; never resurrect IDs."""
         with self._lock:
             now = self._clock()
             state = self._rooms.get(room)
-            if state is None:
-                state = _Room()
-            state.expire(now, self.ttl)
-            result = state.core.serve(request)
-            if result is not None:
-                state.refreshed[request.self_xid] = now
-            if state.core.rows:
-                self._rooms[room] = state
-            else:
-                self._rooms.pop(room, None)
-            return (
-                PlySwapResponse.from_message(room, result)
-                if result is not None
-                else None
-            )
+            if not state or any(
+                now - state.refreshed.get(xid, -math.inf) >= self.ttl for xid in ids
+            ):
+                return False
+            for xid in ids:
+                state.refreshed[xid] = now
+            return True
 
     def sweep(self) -> None:
         with self._lock:

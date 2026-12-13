@@ -171,6 +171,8 @@ def stub(action):
     calls = []
 
     class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"  # Also used for WebSocket upgrade responses.
+
         def log_message(self, format, *args):
             pass
 

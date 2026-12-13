@@ -7,8 +7,7 @@ license = { text = "0BSD" }
 authors = [
   { name = "Alex Klinkhamer", email = "about.rendezqueue@grencez.dev" }
 ]
-dependencies = [
-]
+dependencies = ["websockets>=15,<17"]
 readme = "README.md"
 requires-python = ">=3.9"
 

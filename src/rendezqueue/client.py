@@ -7,10 +7,11 @@ import secrets
 import threading
 import time
 from typing import Any, Callable, List, Optional
+from urllib.parse import urlsplit
 
 from rendezqueue.continuation import Continuation
-from rendezqueue.plyswap_client import ClientState, Mode, Packet
-from rendezqueue.plyswap_transport import HttpTransport
+from rendezqueue.plyswap_client import ClientState, Completion, Mode
+from rendezqueue.plyswap_transport import HttpTransport, validate_endpoint
 
 logger = logging.getLogger(__name__)
 
@@ -19,6 +20,7 @@ logger = logging.getLogger(__name__)
 class _PollRun:
     next_poll_time: float
     next_retry_time: float = 0.0
+    wake_socket: Optional[Callable[[], None]] = None
 
 
 class RendezqueueClient:
@@ -28,7 +30,7 @@ class RendezqueueClient:
     future admission, not owned I/O/callbacks; start() resumes the same state.
     on_complete means local generation completion, not remote application ACK.
     Empty constructor XIDs start fresh; resuming requires a nonempty pair.
-    poll_interval_ms paces waiting for peer activity and error retries.
+    poll_interval_ms paces HTTP polls and retries, not WebSocket delivery.
     Locally ready publications and protocol follow-ups run without that delay.
     """
 
@@ -48,7 +50,14 @@ class RendezqueueClient:
     ) -> None:
         self._url = url
         self._room = room
-        self._transport = HttpTransport(url, room.encode("utf-8"))
+        self._drive_socket = None
+        if urlsplit(url).scheme in ("ws", "wss"):
+            validate_endpoint(url, room.encode(), ("ws", "wss"))
+            from .ws_client import drive
+
+            self._drive_socket = drive
+        else:
+            self._transport = HttpTransport(url, room.encode())
         self.hue = hue
         self.on_data = on_data
         self.on_error = on_error or (
@@ -99,7 +108,7 @@ class RendezqueueClient:
 
     @property
     def current_advertised(self) -> bool:
-        """A successful RPC advertised the current successor, not an app ACK."""
+        """The server has seen this generation, not necessarily its latest batch."""
         with self.lock:
             return self._core.current_advertised
 
@@ -128,6 +137,7 @@ class RendezqueueClient:
             if self._finishing:
                 raise RuntimeError("finish already requested")
             self._finishing = True
+            self._wake_socket()
             try:
                 while True:
                     if self._failure is not None:
@@ -144,9 +154,17 @@ class RendezqueueClient:
                         )
                     self._condition.wait(remaining)
             finally:
-                self.is_stopped = True
-                self._run = None
-                self._condition.notify_all()
+                self._stop()
+
+    def _wake_socket(self) -> None:
+        if self._run is not None and self._run.wake_socket is not None:
+            self._run.wake_socket()
+
+    def _stop(self) -> None:
+        self._wake_socket()
+        self.is_stopped = True
+        self._run = None
+        self._condition.notify_all()
 
     def start(self) -> None:
         with self._condition:
@@ -168,9 +186,7 @@ class RendezqueueClient:
 
     def stop(self) -> None:
         with self._condition:
-            self.is_stopped = True
-            self._run = None
-            self._condition.notify_all()
+            self._stop()
 
     def send(self, value: Any) -> None:
         if isinstance(value, str):
@@ -182,18 +198,14 @@ class RendezqueueClient:
                 raise RuntimeError("client is closed for continuation")
             self._core.enqueue(value)
             run = self._run
-            if run is not None and not self.is_polling and self._input_ready():
+            if run is not None and self._core.input_ready:
+                if self.is_polling:
+                    self._wake_socket()
+                    return
                 run.next_poll_time = min(
                     run.next_poll_time, max(time.monotonic(), run.next_retry_time)
                 )
                 self._condition.notify_all()
-
-    def _input_ready(self) -> bool:
-        return (
-            bool(self._core.peer_xid)
-            and self._core.batch is None
-            and bool(self._core.queued)
-        )
 
     def _poll_loop(self, owner: _PollRun) -> None:
         while True:
@@ -204,6 +216,8 @@ class RendezqueueClient:
                     if self.is_polling:
                         self._condition.wait()
                         continue
+                    if self._finishing and self._core.can_handoff():
+                        return
                     delay = owner.next_poll_time - time.monotonic()
                     if delay <= 0:
                         break
@@ -216,6 +230,76 @@ class RendezqueueClient:
         except Exception:
             logger.exception("Rendezqueue error callback failed")
 
+    def _reject_continuation(self) -> None:
+        self._failure = RuntimeError(
+            "FULL request rejected; continuation may already be used. "
+            "No safe continuation is available."
+        )
+        self._stop()
+        raise self._failure
+
+    def _deliver(self, completion: Completion) -> bool:
+        # State is committed. Keep admission ownership, but never hold the mutex
+        # across application callbacks, including reentrant stop/start.
+        on_data, on_complete = self.on_data, self.on_complete
+        successful = True
+        if on_data is not None:
+            try:
+                on_data(list(completion.values))
+            except Exception as error:
+                successful = False
+                self._report_error(error)
+        if on_complete is not None:
+            try:
+                on_complete()
+            except Exception as error:
+                successful = False
+                self._report_error(error)
+        return successful
+
+    def _poll_http(self) -> bool:
+        with self.lock:
+            peer = self._core.peer_xid
+            confirmed = self._core.peer_confirmed
+            previous_advertised = self._core.previous_advertised
+            mode: Mode = self._ready_mode or (
+                "previous"
+                if (
+                    not self._core.input_ready
+                    and self._previous_next
+                    and self._core.previous is not None
+                    and not (self._core.continuable and confirmed)
+                )
+                else "current"
+            )
+            self._ready_mode = None
+            self._previous_next = mode == "current"
+            packet = self._core.send(mode)
+        if packet is None:
+            return False
+        reply = self._transport.exchange(packet.request)
+        with self.lock:
+            if (
+                reply is None
+                and self._core.continuable
+                and not packet.request.is_reference()
+            ):
+                self._reject_continuation()
+            completion = self._core.accept(packet, reply)
+            if completion is not None:
+                self._ready_mode = (
+                    "current" if self._core.previous_advertised else "previous"
+                )
+            elif (not peer and self._core.peer_xid) or (
+                not confirmed and self._core.peer_confirmed
+            ):
+                self._ready_mode = "current"
+            elif not previous_advertised and self._core.previous_advertised:
+                self._ready_mode = "current"
+            elif reply is None and packet.request.is_reference():
+                self._ready_mode = mode
+        return completion is None or self._deliver(completion)
+
     def _poll(self, owner: Optional[_PollRun] = None) -> None:
         with self.lock:
             if (
@@ -226,92 +310,32 @@ class RendezqueueClient:
                 return
             self.is_polling = True
             self._poll_owner = threading.current_thread()
-        packet: Optional[Packet] = None
         successful = False
         try:
-            with self.lock:
-                generation = self._core.generation
-                peer = self._core.peer_xid
-                confirmed = self._core.peer_confirmed
-                previous_advertised = self._core.previous_advertised
-                mode: Mode = self._ready_mode or (
-                    "previous"
-                    if (
-                        not self._input_ready()
-                        and self._previous_next
-                        and self._core.previous is not None
-                        and not (self._core.continuable and confirmed)
-                    )
-                    else "current"
-                )
-                self._ready_mode = None
-                self._previous_next = mode == "current"
-                packet = self._core.send(mode)
-            if packet is None:
-                return
-            reply = self._transport.exchange(packet.request)
-            with self.lock:
-                if (
-                    reply is None
-                    and self._core.continuable
-                    and not packet.request.is_reference()
-                ):
-                    self._failure = RuntimeError(
-                        "FULL request rejected; continuation may already be used. "
-                        "No safe continuation is available."
-                    )
-                    self.is_stopped = True
-                    self._run = None
-                    raise self._failure
-                completion = self._core.accept(packet, reply)
+            if self._drive_socket is None:
+                successful = self._poll_http()
+            elif owner is not None:
+                self._drive_socket(self, owner)
                 successful = True
-                if self._core.generation != generation:
-                    self._ready_mode = (
-                        "current" if self._core.previous_advertised else "previous"
-                    )
-                elif (not peer and self._core.peer_xid) or (
-                    not confirmed and self._core.peer_confirmed
-                ):
-                    self._ready_mode = "current"
-                elif not previous_advertised and self._core.previous_advertised:
-                    self._ready_mode = "current"
-                elif reply is None and packet.request.is_reference():
-                    self._ready_mode = mode
-                on_data, on_complete = self.on_data, self.on_complete
-            if completion is not None:
-                # State commits first; callbacks run outside the state mutex,
-                # but inside the admission guard, including reentrant stop/start.
-                if on_data is not None:
-                    try:
-                        on_data(list(completion.values))
-                    except Exception as error:
-                        successful = False
-                        self._report_error(error)
-                if on_complete is not None:
-                    try:
-                        on_complete()
-                    except Exception as error:
-                        successful = False
-                        self._report_error(error)
         except Exception as error:
-            successful = False
             with self.lock:
-                if packet is not None:
-                    self._core.timeout(packet)
+                self._core.timeout()
             self._report_error(error)
         finally:
             with self._condition:
                 self.is_polling = False
                 self._poll_owner = None
-                if self._run is not None:
-                    run = self._run
+                run = self._run
+                # A normal socket exit leaves a replacement run ready. A failed
+                # attempt must pace retries even if on_error restarted the client.
+                if run is not None and (not successful or self._drive_socket is None):
                     now = time.monotonic()
                     if not successful or run is not owner:
                         run.next_retry_time = now + self.poll_interval_ms / 1000.0
                         run.next_poll_time = run.next_retry_time
                     else:
                         run.next_retry_time = 0.0
-                        ready = self._ready_mode is not None or self._input_ready()
+                        ready = self._ready_mode is not None or self._core.input_ready
                         run.next_poll_time = (
                             now
                             if ready

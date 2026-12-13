@@ -78,11 +78,11 @@ def test_scenario_packets_are_explicit_and_ordered():
         steps = fixture["steps"] if isinstance(fixture, dict) else fixture
         assert isinstance(steps, list)
         for step in steps:
-            if "req" in step:
-                assert "room" in step["req"] and "room" not in step
-            if "res" in step:
-                assert "room" in step["res"]
-            for packet in (step[name] for name in ("req", "res") if name in step):
+            for key in ("req", "res"):
+                if key not in step:
+                    continue
+                packet = step[key]
+                assert "room" in packet and "room" not in step
                 assert list(packet) == [name for name in order if name in packet], path
         for line in source.splitlines():
             if line.lstrip().startswith("(()"):

@@ -1,6 +1,7 @@
 import http.server
 import socketserver
 import argparse
+from contextlib import ExitStack
 from urllib.parse import urlparse
 from rendezqueue.impl import RendezqueueImpl
 from rendezqueue.plyswap_wire import ROUTE
@@ -130,6 +131,11 @@ def run() -> None:
         "--tryswap_http_path",
         help="Enable TrySwap at this full path",
     )
+    parser.add_argument(
+        "--ws_port",
+        type=int,
+        help="Also serve PlySwap WebSocket on this port (0 for random)",
+    )
     parser.add_argument("--http_path", default=ROUTE, help="Full path for PlySwap RPC")
     parser.add_argument(
         "--plyswap_ttl",
@@ -154,29 +160,44 @@ def run() -> None:
         plyswap_ttl=args.plyswap_ttl,
     )
 
-    if args.ssl_cert:
-        import ssl
+    with ExitStack() as listeners:
+        listeners.callback(server.server_close)
+        context = None
+        if args.ssl_cert:
+            import ssl
 
-        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        context.load_cert_chain(certfile=args.ssl_cert, keyfile=args.ssl_key)
-        server.socket = context.wrap_socket(server.socket, server_side=True)
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.load_cert_chain(certfile=args.ssl_cert, keyfile=args.ssl_key)
+            server.socket = context.wrap_socket(server.socket, server_side=True)
 
-    host, port = server.server_address[:2]
-    scheme = "https" if args.ssl_cert else "http"
-    print(f"PlySwap at {scheme}://{host}:{port}{args.http_path}")
-    if args.tryswap_http_path is not None:
-        print(f"TrySwap at {scheme}://{host}:{port}{args.tryswap_http_path}")
+        host, port = server.server_address[:2]
+        if args.ws_port is not None:
+            from .ws_server import listen
 
-    if args.port_filepath:
-        with open(args.port_filepath, "w") as f:
-            f.write(str(port))
+            ws_port = listeners.enter_context(
+                listen(
+                    server.plyswap,
+                    str(host),
+                    args.ws_port,
+                    args.http_path,
+                    tls=context,
+                )
+            )
+            scheme = "wss" if context else "ws"
+            print(f"WebSocket: {scheme}://{host}:{ws_port}{args.http_path}", flush=True)
+        scheme = "https" if context else "http"
+        print(f"PlySwap at {scheme}://{host}:{port}{args.http_path}", flush=True)
+        if args.tryswap_http_path is not None:
+            print(f"TrySwap at {scheme}://{host}:{port}{args.tryswap_http_path}")
 
-    try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        pass
-    finally:
-        server.server_close()
+        if args.port_filepath:
+            with open(args.port_filepath, "w") as f:
+                f.write(str(port))
+
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
 
 
 if __name__ == "__main__":

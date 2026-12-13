@@ -97,18 +97,7 @@ class PlySwap:
         if not peer_xid:
             if self_xid not in self.rows:
                 self._put(Record(self_xid))
-            bound = self.rows[self_xid].peer_xid
-            if not bound:
-                bound = next(
-                    (
-                        row.self_xid
-                        for row in reversed(self.rows.values())
-                        if row.self_xid != self_xid
-                        and (not row.peer_xid or row.peer_xid == self_xid)
-                    ),
-                    b"",
-                )
-            return Message(self_xid, peer_xid=bound)
+            return self.reply(self_xid, peer_xid)
 
         if self_xid == peer_xid or request.next_xid in (self_xid, peer_xid):
             return None
@@ -127,6 +116,23 @@ class PlySwap:
             old.next_xid if old is not None and bool(old.next_xid) else request.next_xid
         )
         self._put(Record(self_xid, peer_xid, next_xid, request.values))
+        return self.reply(self_xid, peer_xid)
+
+    def reply(self, self_xid: bytes, peer_xid: bytes) -> Message:
+        """Observe an admitted watch without republishing or refreshing either ID."""
+        if not peer_xid:
+            bound = self.rows[self_xid].peer_xid
+            if not bound:
+                bound = next(
+                    (
+                        row.self_xid
+                        for row in reversed(self.rows.values())
+                        if row.self_xid != self_xid
+                        and (not row.peer_xid or row.peer_xid == self_xid)
+                    ),
+                    b"",
+                )
+            return Message(self_xid, peer_xid=bound)
         other = self.rows.get(peer_xid)
         if other is not None and other.peer_xid == self_xid and bool(other.next_xid):
             return Message(self_xid, next_xid=other.next_xid, values=other.values)

@@ -5,7 +5,9 @@ import time
 
 import pytest
 
+from client_http_test import stub
 from client_test import Response, Transport, opening
+from rendezqueue import RendezqueueClient
 
 
 class RunningTransport(Transport):
@@ -17,7 +19,10 @@ class RunningTransport(Transport):
 
     def client(self, hue):
         result = super().client(hue)
-        client = result[0]
+        self.track(result[0])
+        return result
+
+    def track(self, client):
         client.poll_interval_ms = 60_000
         self.clients.append(client)
         idle = threading.Event()
@@ -37,7 +42,6 @@ class RunningTransport(Transport):
             poll_loop(owner)
 
         client._poll_loop = owned_loop
-        return result
 
     def start(self, client):
         client.test_idle.clear()
@@ -388,24 +392,26 @@ def test_current_previous_alternate_even_with_continuous_input_and_errors(runnin
     assert len(errors) == 7
 
 
-def test_error_observer_restart_and_exception_do_not_spin(running):
-    f = running
-    a, _, _, _ = f.client("a")
+@pytest.mark.parametrize("scheme", ["http", "ws"])
+def test_error_observer_restart_and_exception_do_not_spin(running, scheme):
     errors = []
-    f.after = lambda request, response: Response(b"unavailable", 503)
 
     def error_observer(error):
         errors.append(error)
-        a.send("queued")
-        a.stop()
-        f.start(a)
-        raise RuntimeError("error observer failed")
+        if len(errors) == 1:
+            client.send("queued")
+            client.stop()
+            running.start(client)
+            raise RuntimeError("error observer failed")
 
-    a.on_error = error_observer
-    f.start(a)
-    f.idle(a)
-    assert len(f.requests) == len(errors) == 1
-    assert a.outgoing_queue == [b"queued"] and not a.is_polling
+    with stub(lambda: (503, [], b"unavailable")) as (origin, requests):
+        url = origin.replace("http:", f"{scheme}:")
+        client = RendezqueueClient(url, "room", "a", on_error=error_observer)
+        running.track(client)
+        running.start(client)
+        running.idle(client)
+        assert len(requests) == len(errors) == 1
+        assert client.outgoing_queue == [b"queued"] and not client.is_polling
 
 
 def test_stop_interrupts_idle_wait_and_restart_preserves_namespace(running):

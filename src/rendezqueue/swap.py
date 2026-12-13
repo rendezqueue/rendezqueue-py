@@ -37,7 +37,7 @@ def swap_once(
         value: The single value to send.
         timeout: Seconds to wait for a reply.
         hue: Client identifier prefix; a default is used when omitted.
-        poll_interval_ms: Poll cadence while waiting.
+        poll_interval_ms: HTTP poll and connection retry interval.
 
     Returns:
         The list of peer values received (bytes). Empty only if the peer

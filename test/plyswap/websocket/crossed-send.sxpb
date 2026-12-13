@@ -1,0 +1,32 @@
+(())  ; Alice uses WebSocket. Bob uses HTTP. They already know each other's IDs.
+
+; Bob publishes while Alice is idle.
+(()
+ (chan Alice)
+ (req (room "game") (self "Alice-0") (peer "Bob-0"))
+ (res (room "game") (self "Alice-0"))
+)
+(()
+ (req (room "game") (self "Bob-0") (peer "Alice-0") (next "Bob-1") (values (()) "world"))
+ (res (room "game") (self "Bob-0"))
+)
+
+; Alice sends before reading. The queued push and immediate reply are identical.
+(()
+ (chan Alice)
+ (req (room "game") (self "Alice-0") (peer "Bob-0") (next "Alice-1") (values (()) "hello"))
+)
+(()
+ (chan Alice)
+ (res (room "game") (self "Alice-0") (next "Bob-1") (values (()) "world"))
+)
+(()
+ (chan Alice)
+ (res (room "game") (self "Alice-0") (next "Bob-1") (values (()) "world"))
+)
+
+; Bob sees the admitted batch by reference.
+(()
+ (req (room "game") (self "Bob-0") (next "Bob-1"))
+ (res (room "game") (self "Bob-0") (next "Alice-1") (values (()) "hello"))
+)

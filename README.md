@@ -21,6 +21,8 @@ Then you can run `pdm` naturally if `~/.local/bin/` is in your `$PATH`, or you c
 
 ```shell
 pdm run rendezqueue-server --http_port 15050
+# Alternativly specify a WebSocket port alongside or instead of HTTP
+# using the flag: --ws_port 15051
 ```
 
 This serves PlySwap at `/`; `--http_path` selects a different full path.
@@ -38,7 +40,7 @@ Client URLs are full endpoints; they are not rewritten automatically.
 PlySwap JSON uses `room`, `self`, `peer`, `next`, and `values`, with optional `b64`.
 The room scopes the exchange identified by `(self, peer)`.
 Request `next` advertises our successor; reply `self` echoes the requester and reply `next` supplies the peer's successor.
-Supply a nonempty `room` exactly once: in JSON or as `?room=...`.
+Supply a nonempty `room` in JSON. HTTP also accepts `?room=...` instead of the JSON field.
 The `b64` bitmap is unchanged: values=1, IDs=2, room=4; unflagged bytes use Latin-1 and flagged bytes use base64.
 
 Python uses `room`, `self_xid`, `peer_xid`, and `next_xid`; the XID fields are `self`, `peer`, and `next` on the wire.
@@ -48,6 +50,7 @@ Old model, SDK, and wire names are not aliases. Opt-in TrySwap retains its origi
 ## Client scheduling
 
 `poll_interval_ms` paces polling for peer changes and retries after failures.
+It doesn't delay WebSocket pushes or locally ready publications.
 
 ## Commands that continue later
 
@@ -56,7 +59,8 @@ After its application result, call `cursor = client.finish()` from the main thre
 The next process supplies the decoded `self_xid` and `peer_xid` to the constructor, with `continuable=True` and the same endpoint/room.
 
 `finish()` freezes new input, keeps retrying retained snapshots until the peer advances, and waits for owned callbacks/I/O before returning.
-It certifies protocol receipt, not durable application processing.
+For a completed batch the peer must appear under its expected successor ID.
+This certifies protocol receipt, not durable application processing.
 Use the latest pair only once and never concurrently.
 An interrupted command or failed handoff produces no safe continuation; its earlier IDs are not a recovery checkpoint.
 `stop()` alone does not certify a handoff.

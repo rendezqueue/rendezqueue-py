@@ -115,7 +115,31 @@ class ClientState:
         else:
             self.previous_cached = value
 
-    def send(self, mode: Mode) -> Optional[Packet]:
+    @property
+    def input_ready(self) -> bool:
+        return bool(self.peer_xid) and self.batch is None and bool(self.queued)
+
+    def _publication(self) -> Message:
+        # Continuations probe the successor with OPEN until the exact peer
+        # appears. A frozen batch always requires a bound FULL.
+        if (
+            self.continuable
+            and self.peer_xid
+            and not self.peer_confirmed
+            and self.batch is None
+        ):
+            return Message(self.self_xid)
+        return self._current()
+
+    def prepare_current(self) -> Message:
+        self._id(self.generation + 1)  # Check before freezing any queued input.
+        if self.input_ready:
+            self.batch = tuple(self.queued)
+            self.queued.clear()
+            self.current_cached = False
+        return self._publication()
+
+    def send(self, mode: Mode, *, allow_reference: bool = True) -> Optional[Packet]:
         if mode not in ("current", "previous"):
             raise ValueError("invalid PlySwap attempt mode")
         if self.active is not None or (mode == "previous" and self.previous is None):
@@ -123,29 +147,14 @@ class ClientState:
         if self.next_attempt >= MAX_COUNTER:
             raise OverflowError("PlySwap attempt counter exhausted")
         if mode == "current":
-            self._id(self.generation + 1)  # Check before freezing any queued input.
-            if bool(self.peer_xid) and self.batch is None and self.queued:
-                self.batch = tuple(self.queued)
-                self.queued.clear()
-                self.current_cached = False
-            # An empty successor stays unbound until OPEN confirms the peer.
-            # A pending FULL prevents handoff and retains the predecessor.
-            request = (
-                Message(self.self_xid)
-                if (
-                    self.continuable
-                    and bool(self.peer_xid)
-                    and not self.peer_confirmed
-                    and self.batch is None
-                )
-                else self._current()
-            )
+            request = self.prepare_current()
         else:
             assert self.previous is not None
             request = self.previous
         slot = self._slot(request)
         if (
-            slot is not None
+            allow_reference
+            and slot is not None
             and self._hint(slot)
             and request.values
             and bool(request.peer_xid)
@@ -200,27 +209,7 @@ class ClientState:
         ):
             self.current_advertised = True
         if not request.peer_xid:
-            if (
-                self.continuable
-                and bool(self.peer_xid)
-                and request == Message(self.self_xid)
-                and reply == Message(self.self_xid, peer_xid=self.peer_xid)
-            ):
-                self.peer_confirmed = True
-            elif (
-                reply is not None
-                and bool(reply.peer_xid)
-                and not reply.next_xid
-                and self.previous is None
-                and not self.peer_xid
-                and self.generation == 0
-                and request == self._current()
-                and reply.self_xid == request.self_xid
-                and reply.peer_xid != request.self_xid
-            ):
-                self.peer_xid = reply.peer_xid
-                self.peer_confirmed = True
-            return None
+            return self._observe(request, reply) if reply is not None else None
         slot = self._slot(request)
         if slot is None:
             return None
@@ -234,7 +223,46 @@ class ClientState:
             self._set_hint(slot, True)
         if slot == "previous":
             self.previous_advertised = True
-        if slot == "current" and bool(reply.next_xid):
+            return None
+        return self._observe(request, reply)
+
+    def observe(self, reply: Message) -> Optional[Completion]:
+        """Observe our generation, never infer cache admission from a socket frame."""
+        if reply.self_xid != self.self_xid:
+            return None
+        self.current_advertised = True
+        if not reply.peer_xid and not reply.next_xid:
+            return None
+        return self._observe(self._publication(), reply)
+
+    def _observe(self, request: Message, reply: Message) -> Optional[Completion]:
+        if (
+            self.active
+            or reply.self_xid != request.self_xid
+            or request.self_xid != self.self_xid
+        ):
+            return None
+        if not request.peer_xid:
+            if (
+                self.continuable
+                and self.peer_xid
+                and request == Message(self.self_xid)
+                and reply == Message(self.self_xid, peer_xid=self.peer_xid)
+            ):
+                self.peer_confirmed = True
+            elif (
+                reply.peer_xid
+                and not reply.next_xid
+                and self.previous is None
+                and not self.peer_xid
+                and self.generation == 0
+                and request == self._current()
+                and reply.peer_xid != request.self_xid
+            ):
+                self.peer_xid = reply.peer_xid
+                self.peer_confirmed = True
+            return None
+        if reply.next_xid and not reply.peer_xid and request == self._current():
             generation = self.generation + 1
             own_next = self._id(generation)
             if reply.next_xid == own_next:
